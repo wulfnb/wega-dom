@@ -4,6 +4,7 @@ members = [
     "dom/core",
     "html/parser",
 ]
+exclude = ["fuzz"]
 
 [profile.dev]
 debug = 0

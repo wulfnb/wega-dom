@@ -132,3 +132,67 @@ fn parser_budget_stops_real_node_creation() {
     assert!(parser.created() <= 23);
     assert!(d.borrow().node_count() <= 24);
 }
+
+/// The whole tree as text: names, namespaces, attributes and character data.
+fn dump(d: &Document, key: wega_dom::NodeKey, depth: usize, out: &mut String) {
+    use std::fmt::Write;
+    let node = d.node(key).unwrap();
+    write!(out, "\n{:depth$}{:?}", "", node.kind()).unwrap();
+    if let Some(name) = node.qual_name() {
+        write!(out, " {}|{}", name.ns, name.local).unwrap();
+    }
+    for (name, value) in node.attributes() {
+        write!(out, " {}={value:?}", name.local).unwrap();
+    }
+    write!(out, " {:?}", node.text()).unwrap();
+    let inside = d.owned_fragment(key).into_iter().chain(node.children());
+    for child in inside.collect::<Vec<_>>() {
+        dump(d, child, depth + 1, out);
+    }
+}
+/// The document after the first script wrote `pieces` in order.
+fn written(pieces: &[&str]) -> String {
+    let doc = Rc::new(RefCell::new(Document::new(
+        url::Url::parse("https://wega.test/").unwrap(),
+    )));
+    let html = "<p>before<script></script>after<b>end";
+    let mut parser = Parser::new(doc.clone(), html, 30_000, Quiet);
+    assert!(matches!(parser.step(), Step::Script(_)));
+    // Each text goes in front of the unread input, so the last piece is inserted first.
+    for piece in pieces.iter().rev() {
+        parser.write(piece);
+    }
+    loop {
+        match parser.step() {
+            Step::Finished => break,
+            Step::Script(_) => {}
+            Step::Overflow => panic!("unexpected overflow"),
+        }
+    }
+    let doc = doc.borrow();
+    let mut out = String::new();
+    dump(&doc, doc.root(), 0, &mut out);
+    out
+}
+#[test]
+fn text_written_in_pieces_gives_the_same_tree_as_in_one() {
+    for text in [
+        "<div class=\"a b\" id='c' hidden>x</div>y",
+        "&amp;&notit;&#x1F600;&#65&CounterClockwiseContourIntegral;",
+        "<!-- a -- b --!><!doctype html><![CDATA[c]]><?pi?>",
+        "<table><td>cell<div>foster</table><select><option>1",
+        "<svg viewBox='0 0 1 1'><![CDATA[a]]b]]></svg><template><i>t</template>",
+        "<textarea>\r\n</b></textarea><script>if (a</b) '</scr'</script>é😀\r\n\r",
+        "<title>a</titl></title><style>b{}</style></p><p/></br><a href=x&copy=1>",
+    ] {
+        let whole = written(&[text]);
+        let boundaries: Vec<_> = text.char_indices().map(|(at, _)| at).collect();
+        for &at in &boundaries {
+            let (head, tail) = text.split_at(at);
+            assert_eq!(written(&[head, tail]), whole, "{text:?} split at {at}");
+        }
+        let single: Vec<_> = text.split_inclusive(|_: char| true).collect();
+        assert_eq!(single.len(), boundaries.len());
+        assert_eq!(written(&single), whole, "{text:?} one character at a time");
+    }
+}
