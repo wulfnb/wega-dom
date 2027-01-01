@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = [
+    "dom/core",
+    "html/parser",
+]
+
+[profile.dev]
+debug = 0
+incremental = false

@@ -1,0 +1,27 @@
+# wega-dom
+
+The DOM tree and HTML parser of the Wega browser. One of the module repositories joined by [wega](https://github.com/wulfnb/wega).
+
+| Crate | Path | Purpose |
+|---|---|---|
+| `wega-dom` | `dom/core` | Wega's engine-neutral document contract: node identity, read-only views and mutation scopes |
+| `wega-html` | `html/parser` | Wega's incremental HTML parser: tree construction into a wega-dom document |
+
+Depends on: no other Wega repository.
+
+## Develop
+
+    cargo test --workspace --all-features -- --test-threads=1
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+To build the browser against a local checkout of this repository, use
+`scripts/local-modules.py` in `wega`.
+
+## Release
+
+1. Merge to `main` and wait for CI.
+2. Tag the commit: `git tag vX.Y.Z && git push origin vX.Y.Z`. Never move a published tag.
+3. Update the repositories that depend on it, in order, then `wega` with `scripts/bump-module.py`.
+
+Every repository in one build must use the same tag of this one; two tags give two
+incompatible copies of each type.
