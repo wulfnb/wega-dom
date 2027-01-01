@@ -5,7 +5,7 @@ use crate::{
     Mutator, NewAttribute, NodeKey, NodeKind, NodeView,
 };
 use html5ever::QualName;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
 
@@ -30,7 +30,8 @@ enum Data {
 struct Node {
     data: Data,
     parent: Option<NodeKey>,
-    children: Vec<NodeKey>,
+    // A queue, so that emptying a long list from the front is as cheap as from the back.
+    children: VecDeque<NodeKey>,
     template: Option<NodeKey>,
     // Ownership is separate from observable DOM parentage for template contents.
     owner: Option<NodeKey>,
@@ -40,7 +41,7 @@ impl Node {
         Self {
             data,
             parent: None,
-            children: Vec::new(),
+            children: VecDeque::new(),
             template: None,
             owner: None,
         }
@@ -137,19 +138,25 @@ impl Document {
     }
     fn validate(&self, parent: NodeKey, children: &[NodeKey]) -> Result<(), MutationError> {
         self.container(parent)?;
+        // Only the parent itself and nodes with something below them can close a cycle, so
+        // adding a leaf does not walk the ancestors.
+        let mut suspects = HashSet::new();
         for &child in children {
-            self.get(child)?;
-            let mut at = Some(parent);
-            while let Some(k) = at {
-                if k == child {
-                    return Err(MutationError::HierarchyCycle { parent, child });
-                }
-                let n = self.get(k)?;
-                at = n.parent.or(n.owner);
+            let n = self.get(child)?;
+            if child == parent || !n.children.is_empty() || n.template.is_some() {
+                suspects.insert(child);
             }
-            if child == self.root {
-                return Err(MutationError::InvalidParent(child));
+        }
+        let mut at = (!suspects.is_empty()).then_some(parent);
+        while let Some(k) = at {
+            if suspects.contains(&k) {
+                return Err(MutationError::HierarchyCycle { parent, child: k });
             }
+            let n = self.get(k)?;
+            at = n.parent.or(n.owner);
+        }
+        if children.contains(&self.root) {
+            return Err(MutationError::InvalidParent(self.root));
         }
         Ok(())
     }
@@ -168,30 +175,88 @@ impl Document {
     fn detach(&mut self, key: NodeKey) {
         let parent = self.nodes.get_mut(&key).and_then(|n| n.parent.take());
         if let Some(parent) = parent {
-            self.nodes
-                .get_mut(&parent)
-                .unwrap()
-                .children
-                .retain(|k| *k != key);
-            self.dirty.nodes.insert(parent);
-            // The epoch moves on when the whole operation is done.
-            let kind = ChangeKind::Children;
-            self.log.push(self.epoch + 1, Change { key: parent, kind });
+            let siblings = &mut self.nodes.get_mut(&parent).unwrap().children;
+            if siblings.back() == Some(&key) {
+                siblings.pop_back();
+            } else if let Some(index) = siblings.iter().position(|k| *k == key) {
+                siblings.remove(index);
+            }
+            self.children_left(parent);
         }
+    }
+    /// Detaches all children in one step and returns them.
+    fn detach_children(&mut self, parent: NodeKey) -> VecDeque<NodeKey> {
+        let children = self
+            .nodes
+            .get_mut(&parent)
+            .map(|n| std::mem::take(&mut n.children))
+            .unwrap_or_default();
+        for child in &children {
+            self.nodes.get_mut(child).unwrap().parent = None;
+        }
+        if !children.is_empty() {
+            self.children_left(parent);
+        }
+        children
+    }
+    fn children_left(&mut self, parent: NodeKey) {
+        self.dirty.nodes.insert(parent);
+        // The epoch moves on when the whole operation is done.
+        let kind = ChangeKind::Children;
+        self.log.push(self.epoch + 1, Change { key: parent, kind });
+    }
+    /// Validates, then inserts `children`, with fragments replaced by their contents.
+    fn place(
+        &mut self,
+        parent: NodeKey,
+        anchor: Option<NodeKey>,
+        children: &[NodeKey],
+    ) -> Result<(), MutationError> {
+        self.validate(parent, children)?;
+        let expanded = self.expand_fragments(children)?;
+        self.validate(parent, &expanded)?;
+        // A child that comes from elsewhere is a change; only a move within the parent
+        // needs the old order to tell.
+        let stays = |k: &NodeKey| self.nodes[k].parent == Some(parent);
+        let old = expanded
+            .iter()
+            .all(stays)
+            .then(|| self.nodes[&parent].children.clone());
+        for &child in children {
+            if self.is_fragment(child) {
+                self.detach_children(child);
+            }
+        }
+        self.insert(parent, anchor, &expanded);
+        if old.is_none_or(|old| self.nodes[&parent].children != old) {
+            self.changed(parent, ChangeKind::Children);
+        }
+        Ok(())
     }
     // Inputs already validated. Repeated children move to their last position.
     fn insert(&mut self, parent: NodeKey, anchor: Option<NodeKey>, children: &[NodeKey]) {
-        for &child in children {
-            if Some(child) == anchor {
-                continue;
-            }
+        let mut seen = HashSet::new();
+        let mut moved: Vec<_> = children
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&k| Some(k) != anchor && (children.len() == 1 || seen.insert(k)))
+            .collect();
+        moved.reverse();
+        for &child in &moved {
             self.detach(child);
-            let p = self.nodes.get_mut(&parent).unwrap();
-            let index = anchor
-                .and_then(|a| p.children.iter().position(|k| *k == a))
-                .unwrap_or(p.children.len());
-            p.children.insert(index, child);
             self.nodes.get_mut(&child).unwrap().parent = Some(parent);
+        }
+        let siblings = &mut self.nodes.get_mut(&parent).unwrap().children;
+        let index = anchor
+            .and_then(|a| siblings.iter().position(|k| *k == a))
+            .unwrap_or(siblings.len());
+        if let [child] = moved[..] {
+            siblings.insert(index, child);
+        } else {
+            let after = siblings.split_off(index);
+            siblings.extend(moved);
+            siblings.extend(after);
         }
     }
 }
@@ -362,19 +427,7 @@ impl Mutator for DocumentMutator<'_> {
         parent: NodeKey,
         children: &[NodeKey],
     ) -> Result<(), MutationError> {
-        self.0.validate(parent, children)?;
-        let expanded = self.0.expand_fragments(children)?;
-        let children = expanded.as_slice();
-        self.0.validate(parent, children)?;
-        if children.is_empty() {
-            return Ok(());
-        }
-        let old = self.0.get(parent)?.children.clone();
-        self.0.insert(parent, None, children);
-        if self.0.get(parent)?.children != old {
-            self.0.changed(parent, ChangeKind::Children);
-        }
-        Ok(())
+        self.0.place(parent, None, children)
     }
     fn insert_before(
         &mut self,
@@ -386,16 +439,7 @@ impl Mutator for DocumentMutator<'_> {
             .get(anchor)?
             .parent
             .ok_or(MutationError::Detached(anchor))?;
-        self.0.validate(parent, children)?;
-        let expanded = self.0.expand_fragments(children)?;
-        let children = expanded.as_slice();
-        self.0.validate(parent, children)?;
-        let old = self.0.get(parent)?.children.clone();
-        self.0.insert(parent, Some(anchor), children);
-        if self.0.get(parent)?.children != old {
-            self.0.changed(parent, ChangeKind::Children);
-        }
-        Ok(())
+        self.0.place(parent, Some(anchor), children)
     }
     fn replace_children(
         &mut self,
@@ -404,12 +448,14 @@ impl Mutator for DocumentMutator<'_> {
     ) -> Result<(), MutationError> {
         self.0.validate(parent, children)?;
         let expanded = self.0.expand_fragments(children)?;
-        let children = expanded.as_slice();
+        let (fragments, children) = (children, expanded.as_slice());
         self.0.validate(parent, children)?;
-        let old = self.0.get(parent)?.children.clone();
         // Detach first; a retained descendant stays live and is then moved.
-        for k in &old {
-            self.0.detach(*k);
+        let old = self.0.detach_children(parent);
+        for &child in fragments {
+            if self.0.is_fragment(child) {
+                self.0.detach_children(child);
+            }
         }
         self.0.insert(parent, None, children);
         if self.0.get(parent)?.children != old {
@@ -447,9 +493,10 @@ impl Mutator for DocumentMutator<'_> {
     fn reparent_children(&mut self, from: NodeKey, to: NodeKey) -> Result<(), MutationError> {
         self.0.container(from)?;
         self.0.container(to)?;
-        let children = self.0.get(from)?.children.clone();
+        let children: Vec<_> = self.0.get(from)?.children.iter().copied().collect();
         self.0.validate(to, &children)?;
         if from != to {
+            self.0.detach_children(from);
             self.append_children(to, &children)?;
         }
         Ok(())
@@ -471,7 +518,7 @@ impl Mutator for DocumentMutator<'_> {
                     .get_mut(&dest)
                     .unwrap()
                     .children
-                    .push(child_clone);
+                    .push_back(child_clone);
                 self.0.nodes.get_mut(&child_clone).unwrap().parent = Some(dest);
                 stack.push((child, child_clone));
             }
