@@ -265,3 +265,17 @@ fn repeated_collection_does_not_retain_deleted_keys_in_invalidation_set() {
     assert!(dirty.structure);
     assert!(dirty.nodes.is_empty());
 }
+#[test]
+fn a_control_is_filled_by_its_value_or_its_text() {
+    let mut d = doc();
+    let (input, area) = (element(&mut d, "input"), element(&mut d, "textarea"));
+    let empty = d.mutate().create_text("");
+    d.mutate().append_children(area, &[empty]).unwrap();
+    d.mutate().set_attribute(input, attr("value"), "").unwrap();
+    d.mutate().set_attribute(area, attr("value"), "x").unwrap();
+    assert!(!d.is_filled(input) && !d.is_filled(area));
+    d.mutate().set_attribute(input, attr("value"), "a").unwrap();
+    let text = d.mutate().create_text("b");
+    d.mutate().append_children(area, &[text]).unwrap();
+    assert!(d.is_filled(input) && d.is_filled(area));
+}

@@ -214,6 +214,20 @@ pub trait DocumentView {
             ..Default::default()
         }
     }
+    /// Whether an `<input>` or `<textarea>` has a value, which hides its placeholder. Documents
+    /// that keep what the user typed answer for that; this is the value from the markup.
+    fn is_filled(&self, key: NodeKey) -> bool {
+        let Some(node) = self.node(key) else {
+            return false;
+        };
+        if node.element_name().is_some_and(|n| n.local == "textarea") {
+            return node.children().any(|child| {
+                let text = self.node(child).and_then(NodeView::text);
+                text.is_some_and(|text| !text.is_empty())
+            });
+        }
+        node.attr("value").is_some_and(|value| !value.is_empty())
+    }
 }
 
 /// A borrowed document is a document: lets a parser build into a `&mut` the caller already
@@ -249,6 +263,9 @@ impl<D: DocumentView> DocumentView for &mut D {
     }
     fn element_state(&self, key: NodeKey) -> input::ElementState {
         (**self).element_state(key)
+    }
+    fn is_filled(&self, key: NodeKey) -> bool {
+        (**self).is_filled(key)
     }
 }
 
