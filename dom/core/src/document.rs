@@ -395,6 +395,9 @@ impl DocumentView for Document {
         let found = self.named(id, |n| n.attr("id") == Some(id));
         found.first().copied()
     }
+    fn version(&self) -> Option<u64> {
+        Some(self.epoch)
+    }
     fn elements_named(&self, name: &str) -> Vec<NodeKey> {
         self.named(name, |n| {
             n.attr("id") == Some(name) || n.attr("name") == Some(name)

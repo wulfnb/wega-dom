@@ -185,6 +185,11 @@ pub trait DocumentView {
     /// The document node.
     fn root(&self) -> NodeKey;
     fn base_url(&self) -> &Url;
+    /// A number that is different after every change of the document, if it keeps one.
+    /// What was found in the tree stays true while this is the same.
+    fn version(&self) -> Option<u64> {
+        None
+    }
     /// Ownership edges used for retention only, never DOM ancestry/isConnected.
     fn ownership_parent(&self, key: NodeKey) -> Option<NodeKey> {
         self.node(key)?.parent()
@@ -226,6 +231,9 @@ impl<D: DocumentView> DocumentView for &mut D {
     }
     fn elements_named(&self, name: &str) -> Vec<NodeKey> {
         (**self).elements_named(name)
+    }
+    fn version(&self) -> Option<u64> {
+        (**self).version()
     }
     fn root(&self) -> NodeKey {
         (**self).root()
