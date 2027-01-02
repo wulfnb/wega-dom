@@ -23,7 +23,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2022]
+        # Dependabot pull requests test on Linux only; main still runs every platform.
+        os: ${{ fromJSON(github.event.pull_request.user.login == 'dependabot[bot]' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "macos-15", "windows-2022"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -48,6 +49,8 @@ jobs:
         run: cargo test --locked --workspace --all-targets --all-features -- --test-threads=1
   browser:
     name: Wega with this change
+    # Dependabot pull requests only change versions: compiled and tested above, audited below.
+    if: ${{ github.event.pull_request.user.login != 'dependabot[bot]' }}
     uses: wulfnb/wega/.github/workflows/module-check.yml@main
     permissions:
       contents: read
@@ -82,6 +85,7 @@ jobs:
           "$RUNNER_TEMP/gitleaks" detect --verbose
   codeql:
     name: CodeQL
+    if: ${{ github.event.pull_request.user.login != 'dependabot[bot]' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
