@@ -64,6 +64,12 @@ pub struct Document {
     epoch: u64,
     dirty: Invalidations,
     log: ChangeLog,
+    /// The elements with each `id` or `name`, also detached ones, in no particular order.
+    names: HashMap<String, Vec<NodeKey>>,
+}
+/// Whether `Document::names` lists the values of this attribute.
+fn is_name(name: &QualName) -> bool {
+    matches!(&*name.local, "id" | "name")
 }
 impl Document {
     pub fn new(url: Url) -> Self {
@@ -75,6 +81,7 @@ impl Document {
             epoch: 0,
             dirty: Invalidations::default(),
             log: ChangeLog::default(),
+            names: HashMap::new(),
         }
     }
     /// Update the committed document URL (history policy is enforced by the host).
@@ -104,8 +111,50 @@ impl Document {
     }
     fn allocate(&mut self, data: Data) -> NodeKey {
         let key = key();
+        if let Data::Element(_, attrs) = &data {
+            for attr in attrs.iter().filter(|a| is_name(&a.name)) {
+                let named = self.names.entry(attr.value.to_string()).or_default();
+                named.push(key);
+            }
+        }
         self.nodes.insert(key, Node::new(data));
         key
+    }
+    fn forget_name(&mut self, key: NodeKey, name: &str) {
+        let Some(named) = self.names.get_mut(name) else {
+            return;
+        };
+        if let Some(at) = named.iter().rposition(|k| *k == key) {
+            named.swap_remove(at);
+        }
+        if named.is_empty() {
+            self.names.remove(name);
+        }
+    }
+    fn is_connected(&self, key: NodeKey) -> bool {
+        let mut at = key;
+        while let Some(parent) = self.nodes.get(&at).and_then(|n| n.parent) {
+            at = parent;
+        }
+        at == self.root
+    }
+    /// The elements of the tree with this `id` or `name` that `wanted` accepts, in order.
+    fn named(&self, name: &str, wanted: impl Fn(DocumentNode<'_>) -> bool) -> Vec<NodeKey> {
+        let all = self.names.get(name).map_or(&[][..], Vec::as_slice);
+        let accept = |k: &NodeKey| self.node(*k).is_some_and(&wanted);
+        let mut found = Vec::new();
+        for key in all.iter().copied().filter(accept) {
+            // An element with the same `id` and `name` is listed twice.
+            if !found.contains(&key) && self.is_connected(key) {
+                found.push(key);
+            }
+            if found.len() > 1 {
+                // Only the tree knows their order.
+                let tree = crate::preorder(self, self.root);
+                return tree.filter(accept).collect();
+            }
+        }
+        found
     }
     fn get(&self, key: NodeKey) -> Result<&Node, MutationError> {
         self.nodes.get(&key).ok_or(MutationError::Stale(key))
@@ -343,15 +392,13 @@ impl DocumentView for Document {
         self.template_contents_key(key)
     }
     fn element_by_id(&self, id: &str) -> Option<NodeKey> {
-        let mut stack = vec![self.root];
-        while let Some(k) = stack.pop() {
-            let n = self.node(k)?;
-            if n.kind() == NodeKind::Element && n.attr("id") == Some(id) {
-                return Some(k);
-            }
-            stack.extend(n.children().rev());
-        }
-        None
+        let found = self.named(id, |n| n.attr("id") == Some(id));
+        found.first().copied()
+    }
+    fn elements_named(&self, name: &str) -> Vec<NodeKey> {
+        self.named(name, |n| {
+            n.attr("id") == Some(name) || n.attr("name") == Some(name)
+        })
     }
 }
 impl MutationClock for Document {
@@ -479,6 +526,11 @@ impl Mutator for DocumentMutator<'_> {
         let mut stack = vec![key];
         while let Some(k) = stack.pop() {
             if let Some(n) = self.0.nodes.remove(&k) {
+                if let Data::Element(_, attrs) = &n.data {
+                    for attr in attrs.iter().filter(|a| is_name(&a.name)) {
+                        self.0.forget_name(k, &attr.value);
+                    }
+                }
                 if let Some(owner) = n.owner.and_then(|k| self.0.nodes.get_mut(&k)) {
                     owner.template = None;
                 }
@@ -581,6 +633,7 @@ impl Mutator for DocumentMutator<'_> {
         let Data::Element(_, attrs) = &mut self.0.nodes.get_mut(&key).unwrap().data else {
             unreachable!()
         };
+        let (named, mut old_name) = (is_name(&name), None);
         let change = if let Some(a) = attrs
             .iter_mut()
             .find(|a| a.name.ns == name.ns && a.name.local == name.local)
@@ -590,6 +643,7 @@ impl Mutator for DocumentMutator<'_> {
             }
             let old = std::mem::replace(&mut a.value, value.into());
             a.name = name;
+            old_name = named.then(|| old.to_string());
             ChangeKind::attribute(&a.name, Some(old))
         } else {
             let change = ChangeKind::attribute(&name, None);
@@ -599,6 +653,12 @@ impl Mutator for DocumentMutator<'_> {
             });
             change
         };
+        if let Some(old) = old_name {
+            self.0.forget_name(key, &old);
+        }
+        if named {
+            self.0.names.entry(value.into()).or_default().push(key);
+        }
         self.0.changed(key, change);
         Ok(())
     }
@@ -610,6 +670,9 @@ impl Mutator for DocumentMutator<'_> {
         let same = |a: &NewAttribute| a.name.ns == name.ns && a.name.local == name.local;
         if let Some(at) = attrs.iter().position(same) {
             let old = attrs.remove(at);
+            if is_name(&old.name) {
+                self.0.forget_name(key, &old.value);
+            }
             let change = ChangeKind::attribute(&old.name, Some(old.value.to_string()));
             self.0.changed(key, change);
         }
@@ -622,6 +685,7 @@ impl Mutator for DocumentMutator<'_> {
     ) -> Result<(), MutationError> {
         self.0.element(key)?;
         let mut changed = false;
+        let mut names = Vec::new();
         let Data::Element(_, current) = &mut self.0.nodes.get_mut(&key).unwrap().data else {
             unreachable!()
         };
@@ -630,9 +694,13 @@ impl Mutator for DocumentMutator<'_> {
                 .iter()
                 .any(|b| b.name.ns == a.name.ns && b.name.local == a.name.local)
             {
+                names.extend(is_name(&a.name).then(|| a.value.to_string()));
                 current.push(a);
                 changed = true;
             }
+        }
+        for name in names {
+            self.0.names.entry(name).or_default().push(key);
         }
         if changed {
             self.0.changed(key, ChangeKind::Attributes);

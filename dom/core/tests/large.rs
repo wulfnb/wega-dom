@@ -112,3 +112,23 @@ fn repeated_children_and_the_anchor_itself_keep_their_order() {
         assert_eq!(children(d, root), [c, b, anchor, a]);
     });
 }
+
+#[test]
+fn elements_are_found_by_id_without_a_search() {
+    within_limit(|d| {
+        let root = d.root();
+        let id = QualName::new(None, ns!(), "id".into());
+        let mut m = d.mutate();
+        for i in 0..COUNT {
+            let child = element(&mut m);
+            m.set_attribute(child, id.clone(), &format!("n{i}"))
+                .unwrap();
+            m.append_children(root, &[child]).unwrap();
+        }
+        for i in 0..COUNT {
+            let found = d.element_by_id(&format!("n{i}"));
+            assert_eq!(found, d.node(root).unwrap().child_at(i));
+        }
+        assert_eq!(d.element_by_id("missing"), None);
+    });
+}

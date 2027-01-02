@@ -170,6 +170,18 @@ pub trait DocumentView {
     /// `None` when the key does not (or no longer) refer to a node of this document.
     fn node(&self, key: NodeKey) -> Option<Self::Node<'_>>;
     fn element_by_id(&self, id: &str) -> Option<NodeKey>;
+    /// The elements of the document whose `id` or `name` is `name`, in tree order.
+    fn elements_named(&self, name: &str) -> Vec<NodeKey> {
+        let (mut found, mut stack) = (Vec::new(), vec![self.root()]);
+        while let Some(key) = stack.pop() {
+            let Some(node) = self.node(key) else { continue };
+            if node.attr("id") == Some(name) || node.attr("name") == Some(name) {
+                found.push(key);
+            }
+            stack.extend(node.children().rev());
+        }
+        found
+    }
     /// The document node.
     fn root(&self) -> NodeKey;
     fn base_url(&self) -> &Url;
@@ -211,6 +223,9 @@ impl<D: DocumentView> DocumentView for &mut D {
     }
     fn element_by_id(&self, id: &str) -> Option<NodeKey> {
         (**self).element_by_id(id)
+    }
+    fn elements_named(&self, name: &str) -> Vec<NodeKey> {
+        (**self).elements_named(name)
     }
     fn root(&self) -> NodeKey {
         (**self).root()
